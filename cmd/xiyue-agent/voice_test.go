@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func fixtureWAV() []byte {
@@ -86,7 +87,7 @@ func TestVoiceTurnUsesConfiguredASRAndModelBeforePlayback(t *testing.T) {
 }
 
 func TestDeviceDialogueUsesOneWakeCueAndRetainsModelContext(t *testing.T) {
-	transcripts := []string{"我叫测试", "我叫什么", "退出吧。"}
+	transcripts := []string{"我叫测试", "现在插播一段广告", "我叫什么", "退出，退出。"}
 	var turns [][]voiceMessage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -105,6 +106,10 @@ func TestDeviceDialogueUsesOneWakeCueAndRetainsModelContext(t *testing.T) {
 				return
 			}
 			turns = append(turns, request.Messages)
+			if request.Messages[len(request.Messages)-1].Content == "现在插播一段广告" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": voiceMessage{Content: `{"action":"ignore"}`}}}})
+				return
+			}
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"好的，测试。"}}]}`)
 		}
 	}))
@@ -120,6 +125,7 @@ func TestDeviceDialogueUsesOneWakeCueAndRetainsModelContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	cues, spoke, following := 0, 0, 0
+	var originalDeadline time.Time
 	capture := func(context.Context, func([]byte) error) ([]byte, error) { return fixtureWAV(), nil }
 	v := &voiceRuntime{
 		playPCM: func(_ context.Context, src io.Reader) error {
@@ -133,16 +139,29 @@ func TestDeviceDialogueUsesOneWakeCueAndRetainsModelContext(t *testing.T) {
 		speak: func(context.Context, string) error { spoke++; return nil },
 		follow: func(ctx context.Context, emit func([]byte) error) ([]byte, error) {
 			following++
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Error("follow-up did not have a deadline")
+			}
+			if following == 1 {
+				originalDeadline = deadline
+			} else if following == 2 && !deadline.Equal(originalDeadline) {
+				t.Error("ignored audio extended the follow-up window")
+			}
 			return capture(ctx, emit)
 		},
 	}
 	p.runDeviceWake(context.Background(), v, capture, nil)
-	if cues != 1 || spoke != 2 || following != 2 || len(turns) != 2 || len(turns[1]) != 4 ||
-		turns[1][0].Content != speakerInstructions || turns[1][1].Content != "我叫测试" ||
-		turns[1][2].Role != "assistant" || turns[1][3].Content != "我叫什么" {
+	if cues != 1 || spoke != 2 || following != 3 || len(turns) != 3 || len(turns[2]) != 4 ||
+		!strings.Contains(turns[2][0].Content, followupInstructions) || turns[2][1].Content != "我叫测试" ||
+		turns[2][2].Role != "assistant" || turns[2][3].Content != "我叫什么" {
 		t.Fatalf("unexpected dialogue: cues=%d replies=%d follow-ups=%d history=%v", cues, spoke, following, turns)
 	}
 	if v.last.Stage != "conversation_ended" {
 		t.Fatal("session did not stop on command")
+	}
+	p.runDeviceWake(context.Background(), v, capture, nil)
+	if cues != 1 {
+		t.Fatal("an immediate wake bypassed the exit cooldown")
 	}
 }

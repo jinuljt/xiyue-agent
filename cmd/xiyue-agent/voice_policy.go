@@ -19,8 +19,19 @@ const speakerInstructions = `你是喜悦 Voice 音箱的语音助手。根据�
 用户明确要求设置倒计时时返回 {"action":"countdown","seconds":秒数}。明确要求在一段时间后提醒时返回 {"action":"reminder","seconds":秒数,"content":"要提醒的事情"}。参数缺失时只用 speak 简短追问缺的参数。用户明确确认继续当前已暂停等待确认的步骤时返回 {"action":"next_step"}。
 只返回一种动作。询问、假设、多项指令或指令含糊时不要发起设备动作。请勿承诺尚未执行的操作。缺少实时信息时如实说明。`
 
+const followupInstructions = `
+这段文字来自免唤醒接话，可能是电视或旁人的话。先判断是否在和你说话。
+明确的新问题、对你发出的指令、与上一轮有关的接话（包括很短的回答）正常处理。
+旁白、广告、旁人之间的对话、孤立语气词或无法判断对象的片段，返回 {"action":"ignore"}，不要回答或调用工具。
+明确对你下达的本机计时、提醒或流程继续指令，可以返回 {"action":"local_command"}，由音箱按原句核对并执行。`
+
 var endDialogue = regexp.MustCompile(`^(?:(?:谢谢|好了|好|行)[，,\s]*)?(?:请|那就|我们)?(?:先)?(?:结束(?:对话|聊天)|退出(?:对话|聊天)?|不聊|不用(?:再|继续)聊|(?:今天|这次)?(?:就这样|到这(?:里|儿))|下次再聊|再见|拜拜)(?:了|吧|啦)?$`)
 var hypotheticalTask = regexp.MustCompile(`^(?:请|你能)?(?:说说|解释|举例|如何|怎么|怎样|如果|假如|不要|不用)`)
+var repeatedExit = regexp.MustCompile(`^(?:退出[，,。！？.!?\s]*){2,}$`)
+
+func endsDialogue(command string) bool {
+	return endDialogue.MatchString(command) || repeatedExit.MatchString(command)
+}
 
 type voicePlan struct {
 	Action    string          `json:"action"`
@@ -47,7 +58,7 @@ func parseVoicePlan(reply string) (voicePlan, error) {
 		return voicePlan{}, errors.New("语音回复格式无效")
 	}
 	switch plan.Action {
-	case "speak", "end", "countdown", "reminder", "next_step", "tool", "start_practice", "stop_practice":
+	case "speak", "end", "ignore", "local_command", "countdown", "reminder", "next_step", "tool", "start_practice", "stop_practice":
 		return plan, nil
 	default:
 		return voicePlan{}, errors.New("语音回复动作无效")

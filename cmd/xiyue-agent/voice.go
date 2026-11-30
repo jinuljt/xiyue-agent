@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -26,22 +27,24 @@ const (
 )
 
 type voiceRuntime struct {
-	confirmLogin   func(string) bool
-	speak          func(context.Context, string) error
-	playPCM        pcmPlayer
-	mu             sync.Mutex
-	active         bool
-	cancel         context.CancelFunc
-	last           *voiceResult
-	wakeReady      bool
-	follow         voiceCapture
-	conversing     bool
-	following      bool
-	alarmCancel    context.CancelFunc
-	alarmClock     string
-	playbackCancel context.CancelFunc
-	roomCancel     context.CancelFunc
-	roomDone       chan struct{}
+	confirmLogin       func(string) bool
+	speak              func(context.Context, string) error
+	playPCM            pcmPlayer
+	mu                 sync.Mutex
+	active             bool
+	cancel             context.CancelFunc
+	last               *voiceResult
+	wakeReady          bool
+	follow             voiceCapture
+	conversing         bool
+	conversationCancel context.CancelFunc
+	wakeBlockedUntil   time.Time
+	following          bool
+	alarmCancel        context.CancelFunc
+	alarmClock         string
+	playbackCancel     context.CancelFunc
+	roomCancel         context.CancelFunc
+	roomDone           chan struct{}
 }
 
 type voiceCapture func(context.Context, func([]byte) error) ([]byte, error)
@@ -237,7 +240,10 @@ func transcribeSenseVoice(ctx context.Context, cfg ServiceConfig, key string, wa
 		return "", errors.New("语音识别返回格式无效")
 	}
 	result.Text = strings.TrimSpace(result.Text)
-	if result.Text == "" || len(result.Text) > 16000 {
+	if result.Text == "" {
+		return "", errNoSpeech
+	}
+	if len(result.Text) > 16000 {
 		return "", errors.New("没有识别到可用文字")
 	}
 	return result.Text, nil
@@ -267,6 +273,9 @@ func speakSystem(ctx context.Context, text string) error {
 		return errors.New("系统播报内容为空或过长")
 	}
 	cmd := exec.CommandContext(ctx, systemTTS, "--notify-pns", text)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
 		return errors.New("音箱系统播报失败或超时")
 	}
@@ -311,11 +320,25 @@ func (a *api) voiceRoutes(m *http.ServeMux) {
 var errVoiceBusy = errors.New("音箱正在处理另一段语音")
 
 func (v *voiceRuntime) stopTurn() {
+	if v.exitConversation() {
+		return
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.cancel != nil {
 		v.cancel()
 	}
+}
+
+func (v *voiceRuntime) exitConversation() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.conversationCancel == nil {
+		return false
+	}
+	v.wakeBlockedUntil = time.Now().Add(wakeCooldown)
+	v.conversationCancel()
+	return true
 }
 
 func (v *voiceRuntime) stopAlarm() bool {
@@ -411,8 +434,9 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 		return result, errVoiceBusy
 	}
 	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
+	followup := dialogue != nil && !cue
 	v.active, v.cancel = true, cancel
-	v.following = dialogue != nil && !cue
+	v.following = followup
 	v.mu.Unlock()
 	var transcript, response string
 	defer func() {
@@ -426,7 +450,7 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 			}
 		}
 		cancel()
-		if result.Stage != "confirmed_on_device" && !errors.Is(err, errNoSpeech) && (transcript != "" || result.Stage == "asr" || result.Stage == "capture") {
+		if result.Stage != "confirmed_on_device" && result.Stage != "background_ignored" && !errors.Is(err, errNoSpeech) && (transcript != "" || result.Stage == "asr" || result.Stage == "capture") {
 			p.activity.dialogue(transcript, response, result)
 		}
 		v.mu.Lock()
@@ -434,7 +458,7 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 		v.active = false
 		v.following = false
 		v.cancel = nil
-		if !errors.Is(err, errNoSpeech) {
+		if !errors.Is(err, errNoSpeech) && result.Stage != "background_ignored" {
 			v.last = &result
 		}
 	}()
@@ -465,13 +489,30 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 			return "", errors.New("请先配置可用的语音识别服务")
 		}
 		result.Stage = "capture"
-		return p.captureAndTranscribe(ctx, s, capture, nil, &result, false)
+		listenCtx := ctx
+		if followup && !dialogue.followUntil.IsZero() {
+			window, end := context.WithDeadline(ctx, dialogue.followUntil)
+			defer end()
+			listenCtx = window
+		}
+		text, err := p.captureAndTranscribe(listenCtx, s, capture, nil, &result, false)
+		if followup && listenCtx.Err() == context.DeadlineExceeded {
+			return "", errNoSpeech
+		}
+		return text, err
 	}
 	text, err := listen()
 	v.mu.Lock()
 	v.following = false
 	v.mu.Unlock()
 	if err != nil {
+		if followup && errors.Is(err, errNoSpeech) && time.Now().Before(dialogue.followUntil) {
+			result.Stage = "background_ignored"
+			return result, nil
+		}
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
 		return result, err
 	}
 	command := text
@@ -484,8 +525,12 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 	}
 	transcript = text
 	command = strings.TrimRight(strings.TrimSpace(command), "。！？.!? ")
-	if endDialogue.MatchString(command) {
+	if endsDialogue(command) {
 		result.Stage = "conversation_ended"
+		return result, nil
+	}
+	if followup && !strings.ContainsFunc(command, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) {
+		result.Stage = "background_ignored"
 		return result, nil
 	}
 	switch command {
@@ -505,7 +550,7 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 		question = activeQuestion(s, time.Now().UTC())
 	}
 	var taskReply voiceTaskReply
-	if practice == "" && question == nil && result.Language == "zh" {
+	if !followup && practice == "" && question == nil && result.Language == "zh" {
 		taskReply, err = p.voiceTask(command, time.Now().UTC())
 	}
 	if err != nil {
@@ -524,10 +569,17 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 			previous = dialogue.history
 		}
 		var plan voicePlan
-		reply, err = p.voiceReply(ctx, s, text, replyOptions{history: previous, voicePlan: &plan, beforeRoom: &roomBefore, question: question, practice: practice != "", dialogueInstructions: dialoguePrompt(s.Settings, practice)})
+		reply, err = p.voiceReply(ctx, s, text, replyOptions{history: previous, voicePlan: &plan, beforeRoom: &roomBefore, question: question, practice: practice != "", followup: followup, dialogueInstructions: dialoguePrompt(s.Settings, practice)})
 		result.ModelMS = time.Since(start).Milliseconds()
 		if err != nil {
 			return result, err
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if plan.Action == "ignore" {
+			result.Stage = "background_ignored"
+			return result, nil
 		}
 		if plan.Action == "end" {
 			if !hypotheticalTask.MatchString(command) {
@@ -567,6 +619,12 @@ func (p *Platform) runSpeechTurn(parent context.Context, v *voiceRuntime, captur
 				if err == nil && taskReply.taskID != "" {
 					reply = localizedVoiceText(language, "action_ok")
 				}
+			}
+		case plan.Action == "local_command" && followup && practice == "":
+			taskReply, err = p.voiceTask(command, time.Now().UTC())
+			reply = taskReply.text
+			if err != nil || !taskReply.handled {
+				reply = localizedVoiceText(language, "verify_action")
 			}
 		case plan.Action != "":
 			taskReply, err = p.applyVoicePlan(plan, command, language, time.Now().UTC())

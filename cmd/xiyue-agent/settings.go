@@ -386,6 +386,7 @@ type replyOptions struct {
 	toolResult           string
 	dialogueInstructions string
 	practice             bool
+	followup             bool
 }
 
 type voiceMessage struct {
@@ -422,6 +423,9 @@ func (p *Platform) requestReply(ctx context.Context, s State, message string, op
 	}
 	endpoint := config.Endpoint
 	var payload any = map[string]string{"message": message}
+	if useExternal && options.followup {
+		payload = map[string]string{"message": "你正在处理音箱连续对话转写。若是电视旁白、旁人之间的对话、无意义片段，或无法判断是否在对助手说话，只回复 JSON {\"action\":\"ignore\"}。明确问答照常简短回复。转写内容如下：\n" + message}
+	}
 	anthropic := service == "llm" && (config.Provider == "anthropic" || config.Provider == "custom_anthropic")
 	if service == "llm" {
 		path := "/chat/completions"
@@ -441,6 +445,9 @@ func (p *Platform) requestReply(ctx context.Context, s State, message string, op
 			instructions += options.toolPrompt
 		}
 		instructions += options.dialogueInstructions
+		if options.followup && options.toolResult == "" {
+			instructions += followupInstructions
+		}
 		if options.voicePlan != nil && !anthropic {
 			history = append([]voiceMessage{{"system", instructions}}, history...)
 		}
@@ -587,12 +594,22 @@ func (p *Platform) requestReply(ctx context.Context, s State, message string, op
 	if service == "llm" && options.voicePlan != nil {
 		plan, err := parseVoicePlan(reply)
 		if err != nil {
+			if options.followup && options.toolResult == "" {
+				*options.voicePlan = voicePlan{Action: "ignore"}
+				return "", nil
+			}
 			if options.dialogueProbe || s.Settings.replyLanguage() != "zh" {
 				return "", err
 			}
 			plan = voicePlan{Action: "speak", Language: "zh", Speech: "我没听明白，请再说一遍。"}
 		}
 		*options.voicePlan = plan
+	}
+	if useExternal && options.followup && options.voicePlan != nil {
+		if plan, err := parseVoicePlan(reply); err == nil && plan.Action == "ignore" {
+			*options.voicePlan = plan
+			return "", nil
+		}
 	}
 	return reply, nil
 }

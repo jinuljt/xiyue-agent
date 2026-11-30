@@ -14,6 +14,72 @@ import (
 	"time"
 )
 
+func TestWakeKeywordsKeepExplicitThresholdAndAddLocalExit(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "keywords.txt")
+	const raw = "n ǐ h ǎo x ǐ y uè #0.20 @你好喜悦\nn í h ǎo x ǐ y uè #0.55 @你好喜悦\nt íng zh ǐ #0.16 @停止\n"
+	if err := os.WriteFile(source, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := prepareWakeKeywords(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(raw, "#0.20", "#0.35", 1) + "t uì ch ū #0.35 @退出\n"
+	if string(data) != want {
+		t.Fatalf("keywords: %s", data)
+	}
+	labels, err := wakeKeywordLabels(path)
+	if err != nil || len(labels) != 1 || !labels["你好喜悦"] {
+		t.Fatalf("wake options: %v %v", labels, err)
+	}
+}
+
+func TestLocalExitCancelsSessionWhileMicrophoneIsWaiting(t *testing.T) {
+	p, err := openPlatform(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := settingsInput(p.snapshot().Settings)
+	input.ASR = ServiceInput{Provider: "sensevoice", Endpoint: "http://127.0.0.1:8765"}
+	if err = p.saveSettings(input); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	captureStarted, sessionEnded := make(chan struct{}), make(chan struct{})
+	capture := func(ctx context.Context, _ func([]byte) error) ([]byte, error) {
+		close(captureStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	v := &voiceRuntime{}
+	go func() {
+		p.runDeviceWake(ctx, v, capture, nil)
+		close(sessionEnded)
+	}()
+	select {
+	case <-captureStarted:
+	case <-ctx.Done():
+		t.Fatal("capture did not start")
+	}
+	if !v.exitConversation() {
+		t.Fatal("local exit did not find an active session")
+	}
+	select {
+	case <-sessionEnded:
+	case <-ctx.Done():
+		t.Fatal("capture was not cancelled")
+	}
+	if v.active || v.conversing || v.conversationCancel != nil {
+		t.Fatal("the exit left a session active")
+	}
+}
+
 func TestOH2PCaptureEndsOnSilenceAndExcludesPlaybackReference(t *testing.T) {
 	raw := make([]byte, 60*captureFrameSamples*16)
 	for n := 0; n < 60*captureFrameSamples; n++ {

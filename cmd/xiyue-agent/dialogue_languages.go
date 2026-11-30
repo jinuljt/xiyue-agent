@@ -182,8 +182,9 @@ func dialoguePrompt(s SystemConfig, practice string) string {
 }
 
 type dialogueSession struct {
-	history  []voiceMessage
-	practice string
+	history     []voiceMessage
+	practice    string
+	followUntil time.Time
 }
 
 func selectSpeechLanguage(settings SystemConfig, plan voicePlan) (string, bool) {

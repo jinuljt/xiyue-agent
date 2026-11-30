@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ import (
 const (
 	captureFrameSamples = 320 // 20 milliseconds at 16 kHz.
 	captureLimitFrames  = 600
+	followupWindow      = 9 * time.Second
+	wakeCooldown        = 3 * time.Second
+	localExitKeyword    = "退出"
 )
 
 var errNoSpeech = errors.New("未检测到足够的说话声")
@@ -200,17 +204,32 @@ func (p *Platform) serveWakeSocket(ctx context.Context, listener net.Listener, v
 
 func (p *Platform) runDeviceWake(ctx context.Context, v *voiceRuntime, capture voiceCapture, setLED func(bool)) {
 	v.mu.Lock()
-	if v.conversing || v.active {
+	if v.conversing || v.active || time.Now().Before(v.wakeBlockedUntil) {
 		v.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	v.conversing = true
+	v.conversationCancel = cancel
 	v.mu.Unlock()
-	defer func() { v.mu.Lock(); v.conversing = false; v.mu.Unlock() }()
+	defer func() {
+		cancel()
+		v.mu.Lock()
+		v.conversing = false
+		v.conversationCancel = nil
+		v.mu.Unlock()
+	}()
 	var dialogue dialogueSession
 	first := true
 	for ctx.Err() == nil {
 		result, err := p.runSpeechTurn(ctx, v, capture, setLED, &dialogue, first)
+		if result.Stage == "conversation_ended" {
+			v.stopTurn()
+			return
+		}
+		if !first && result.Stage == "background_ignored" && time.Now().Before(dialogue.followUntil) {
+			continue
+		}
 		if err != nil || result.Stage != "completed" {
 			return
 		}
@@ -244,6 +263,7 @@ func (p *Platform) runDeviceWake(ctx context.Context, v *voiceRuntime, capture v
 			return
 		}
 		first, capture = false, v.follow
+		dialogue.followUntil = time.Now().Add(followupWindow)
 	}
 }
 
@@ -285,10 +305,15 @@ func (p *Platform) runWakeDetector(parent context.Context, binary, keywords stri
 			log.Print("喜悦 Agent 本机唤醒检测器已就绪")
 		}
 		if word, ok := detectedWakeWord(line); ok {
-			if word == "停止" {
+			switch word {
+			case localExitKeyword:
+				v.exitConversation()
+			case "停止":
 				v.stopPlayback()
-			} else if word == p.snapshot().Settings.WakeWord {
-				go p.runDeviceWake(parent, v, capture, setLED)
+			default:
+				if word == p.snapshot().Settings.WakeWord {
+					go p.runDeviceWake(parent, v, capture, setLED)
+				}
 			}
 		}
 	}
@@ -311,11 +336,68 @@ func wakeKeywordLabels(path string) (map[string]bool, error) {
 	scanner := bufio.NewScanner(io.LimitReader(file, 16<<10))
 	for scanner.Scan() {
 		_, label, found := strings.Cut(scanner.Text(), "@")
-		if label = strings.TrimSpace(label); found && label != "" && label != "停止" {
+		if label = strings.TrimSpace(label); found && label != "" && label != "停止" && label != localExitKeyword {
 			labels[label] = true
 		}
 	}
 	return labels, scanner.Err()
+}
+
+func prepareWakeKeywords(source string) (string, error) {
+	file, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	var lines []string
+	hasExit := false
+	scanner := bufio.NewScanner(io.LimitReader(file, 16<<10))
+	for scanner.Scan() {
+		line := scanner.Text()
+		_, label, ok := strings.Cut(line, "@")
+		label = strings.TrimSpace(label)
+		if ok && label != "" && label != "停止" {
+			hasExit = hasExit || label == localExitKeyword
+			fields := strings.Fields(line)
+			hasThreshold := false
+			for i, field := range fields {
+				if !strings.HasPrefix(field, "#") {
+					continue
+				}
+				threshold, err := strconv.ParseFloat(field[1:], 64)
+				if err != nil || threshold < 0.35 {
+					fields[i] = "#0.35"
+				}
+				hasThreshold = true
+			}
+			if !hasThreshold {
+				for i, field := range fields {
+					if strings.HasPrefix(field, "@") {
+						fields = slices.Insert(fields, i, "#0.35")
+						break
+					}
+				}
+			}
+			line = strings.Join(fields, " ")
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	if !hasExit {
+		lines = append(lines, "t uì ch ū #0.35 @"+localExitKeyword)
+	}
+	generated, err := os.CreateTemp("", "xiyue-wake-*.txt")
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := io.WriteString(generated, strings.Join(lines, "\n")+"\n")
+	if err = errors.Join(writeErr, generated.Close()); err != nil {
+		os.Remove(generated.Name())
+		return "", err
+	}
+	return generated.Name(), nil
 }
 
 func sendWakePacket(path, packet string) error {

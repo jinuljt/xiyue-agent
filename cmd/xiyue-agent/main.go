@@ -642,7 +642,7 @@ func main() {
 			return captureOH2P(ctx, arecord, *vad, 12*time.Second, emit)
 		}
 		voice.follow = func(ctx context.Context, emit func([]byte) error) ([]byte, error) {
-			return captureOH2P(ctx, arecord, *vad, 15*time.Second, emit)
+			return captureOH2P(ctx, arecord, *vad, 6*time.Second, emit)
 		}
 		go p.serveWakeSocket(ctx, wakes, voice, capture, captureLED)
 		if *wakeDetector != "" {
@@ -651,7 +651,12 @@ func main() {
 				log.Fatal("本机唤醒词文件缺少当前配置的唤醒词")
 			}
 			p.wakeWords = labels
-			go p.serveWakeDetector(ctx, *wakeDetector, *wakeKeywords, voice, capture, captureLED)
+			keywords, err := prepareWakeKeywords(*wakeKeywords)
+			if err != nil {
+				log.Fatalf("无法准备本机唤醒词: %v", err)
+			}
+			defer os.Remove(keywords)
+			go p.serveWakeDetector(ctx, *wakeDetector, keywords, voice, capture, captureLED)
 		}
 	}
 	if err := room.restore(p); err != nil {
