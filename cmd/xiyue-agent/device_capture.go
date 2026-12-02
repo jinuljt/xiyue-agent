@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -165,9 +166,21 @@ func openPrivateSocket(path string) (*net.UnixListener, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(dir)
+	directory, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer directory.Close()
+	info, err := directory.Stat()
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("本机套接字应位于权限为 0700 的目录")
+	}
+	// Serialize inspection, removal and binding among Agent processes.
+	if err := syscall.Flock(int(directory.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, err
+	}
+	if err := removeStaleUnixSocket(path); err != nil {
+		return nil, err
 	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -178,6 +191,38 @@ func openPrivateSocket(path string) (*net.UnixListener, error) {
 		return nil, err
 	}
 	return listener, nil
+}
+
+func removeStaleUnixSocket(path string) error {
+	original, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if original.Mode()&os.ModeSocket == 0 {
+		return errors.New("本机套接字路径已被其他文件占用")
+	}
+	probe, err := net.DialTimeout("unix", path, 300*time.Millisecond)
+	if err == nil {
+		_ = probe.Close()
+		return errors.New("本机套接字仍在使用")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
+	}
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) {
+		return errors.New("本机套接字已被另一个进程更换")
+	}
+	return os.Remove(path)
 }
 
 func (p *Platform) serveWakeSocket(ctx context.Context, listener net.Listener, v *voiceRuntime, capture voiceCapture, setLED func(bool)) {

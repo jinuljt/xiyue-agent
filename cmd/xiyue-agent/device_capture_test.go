@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,48 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPrivateSocketRecoversAfterUncleanShutdown(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "xiyue-wake-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "wake.sock")
+	before, err := openPrivateSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := openPrivateSocket(path); err == nil {
+		_ = duplicate.Close()
+		t.Fatal("a second listener replaced the active socket")
+	}
+	before.SetUnlinkOnClose(false)
+	if err := before.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := openPrivateSocket(path)
+	if err != nil {
+		t.Fatalf("restart with a leftover socket: %v", err)
+	}
+	defer after.Close()
+	client, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("recovered socket does not accept connections: %v", err)
+	}
+	_ = client.Close()
+	occupied := filepath.Join(filepath.Dir(path), "not-a-socket")
+	if err := os.WriteFile(occupied, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if listener, err := openPrivateSocket(occupied); err == nil {
+		_ = listener.Close()
+		t.Fatal("replaced a regular file")
+	}
+	if saved, err := os.ReadFile(occupied); err != nil || string(saved) != "keep" {
+		t.Fatalf("regular file changed: %q, %v", saved, err)
+	}
+}
 
 func TestWakeKeywordsKeepExplicitThresholdAndAddLocalExit(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "keywords.txt")
