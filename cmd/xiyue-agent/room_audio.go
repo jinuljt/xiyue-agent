@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type roomAudioConfig struct {
 	Volume           int    `json:"volume"`
 	AutoGain         bool   `json:"auto_gain"`
 	VoiceEnhancement *bool  `json:"voice_enhancement,omitempty"`
+	SoundLighting    bool   `json:"sound_lighting,omitempty"`
 	Username         string `json:"username,omitempty"`
 }
 
@@ -66,8 +68,8 @@ func (c *roomAudioConfig) validate() error {
 	if len([]rune(c.Name)) > 60 {
 		return errors.New("收音名称最多 60 个字")
 	}
-	if c.Volume < 0 || c.Volume > 100 {
-		return errors.New("音量须在 0 到 100 之间")
+	if c.Volume < 0 || c.Volume > 200 {
+		return errors.New("听音增益须在 0 到 200 之间")
 	}
 	if c.Source == "" {
 		return nil
@@ -99,13 +101,15 @@ type roomAudioStatus struct {
 }
 
 type roomAudio struct {
-	mu     sync.Mutex
-	parent context.Context
-	voice  *voiceRuntime
-	client *http.Client
-	cancel context.CancelFunc
-	done   chan struct{}
-	status roomAudioStatus
+	mu            sync.Mutex
+	parent        context.Context
+	voice         *voiceRuntime
+	client        *http.Client
+	cancel        context.CancelFunc
+	done          chan struct{}
+	status        roomAudioStatus
+	volume        atomic.Int32
+	playVisualPCM pcmPlayer
 }
 
 type roomReadDeadline struct{ net.Conn }
@@ -190,7 +194,7 @@ func (r *roomAudio) relay(ctx context.Context, c roomAudioConfig, password strin
 	frames := make(chan roomFrame, 12)
 	finished := make(chan error, 1)
 	go func() {
-		finished <- wav.stream(ctx, c, frames, func(level int) {
+		finished <- wav.stream(ctx, c, frames, func() int { return int(r.volume.Load()) }, func(level int) {
 			now := time.Now().UTC()
 			r.mu.Lock()
 			r.status.LastAudio = &now
@@ -199,7 +203,11 @@ func (r *roomAudio) relay(ctx context.Context, c roomAudioConfig, password strin
 		})
 	}()
 	player := &roomPCMReader{ctx: ctx, frames: frames, onPlay: func() { r.stage("playing") }}
-	playErr := r.voice.playPCM(ctx, player)
+	play := r.voice.playPCM
+	if c.SoundLighting && r.playVisualPCM != nil {
+		play = r.playVisualPCM
+	}
+	playErr := play(ctx, player)
 	body.Close()
 	streamErr := <-finished
 	if playErr != nil {
@@ -302,7 +310,50 @@ func (a *api) roomAudioRoutes(m *http.ServeMux) {
 		status := a.room.runtimeSnapshot()
 		s := a.platform.snapshot()
 		writeJSON(w, 200, map[string]any{"available": a.room.available(), "config": a.platform.roomConfig(), "status": status,
-			"listening": s.RoomListening, "password_configured": s.Sealed[roomPasswordKey] != ""})
+			"listening": s.RoomListening, "password_configured": s.Sealed[roomPasswordKey] != "",
+			"sound_lighting_available": a.room != nil && a.room.playVisualPCM != nil})
+	})
+	m.HandleFunc("PATCH /api/room-audio", func(w http.ResponseWriter, req *http.Request) {
+		var in struct {
+			Name   string `json:"name"`
+			Volume *int   `json:"volume"`
+		}
+		nameAndVolume := func() error {
+			if err := decode(w, req, &in); err != nil {
+				return err
+			}
+			if in.Volume == nil {
+				return errors.New("请填写听音增益")
+			}
+			r := a.room
+			if r == nil {
+				return errors.New("远程听音不可用")
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.cancel == nil || r.status.Stage == "stopping" {
+				return errors.New("此时没有正在运行的听音")
+			}
+			c := a.platform.roomConfig()
+			c.Name, c.Volume = in.Name, *in.Volume
+			if err := c.validate(); err != nil {
+				return err
+			}
+			if err := a.platform.change(func(s *State) error {
+				s.RoomAudio = &c
+				return nil
+			}); err != nil {
+				return err
+			}
+			r.status.Name = c.Name
+			r.volume.Store(int32(c.Volume))
+			return nil
+		}
+		if err := nameAndVolume(); err != nil {
+			bad(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"saved": true})
 	})
 	m.HandleFunc("PUT /api/room-audio", func(w http.ResponseWriter, req *http.Request) {
 		var in roomAudioInput
@@ -456,6 +507,7 @@ func (r *roomAudio) startWithConfig(p *Platform, draft *roomAudioInput) (roomAud
 		}
 		ctx, cancel := context.WithCancel(r.parent)
 		r.cancel, r.done = cancel, make(chan struct{})
+		r.volume.Store(int32(c.Volume))
 		r.status = roomAudioStatus{Name: c.Name, Running: true, Stage: "connecting"}
 		go r.run(ctx, c, password, r.done)
 	}

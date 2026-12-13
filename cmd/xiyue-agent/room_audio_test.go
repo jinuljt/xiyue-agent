@@ -30,6 +30,7 @@ func TestRoomAudioLifecycleAndPriority(t *testing.T) {
 	var connections atomic.Int32
 	const username, password = "demo-user", "demo-camera-password"
 	drop := make(chan struct{})
+	liveSample := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/audio.wav" {
 			http.NotFound(w, r)
@@ -45,6 +46,15 @@ func TestRoomAudioLifecycleAndPriority(t *testing.T) {
 		_, _ = w.Write(header)
 		_, _ = w.Write(quiet)
 		w.(http.Flusher).Flush()
+		if number == 2 {
+			select {
+			case <-liveSample:
+				_, _ = w.Write(quiet)
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if number == 2 {
 			select {
 			case <-drop:
@@ -79,10 +89,19 @@ func TestRoomAudioLifecycleAndPriority(t *testing.T) {
 			return ctx.Err()
 		}
 		played <- int16(binary.LittleEndian.Uint16(packet[:]))
-		_, err := io.Copy(io.Discard, r)
-		return err
+		for {
+			if _, err := io.ReadFull(r, packet[:]); err != nil {
+				return err
+			}
+			played <- int16(binary.LittleEndian.Uint16(packet[:]))
+		}
 	}}
 	room := newRoomAudio(ctx, v)
+	var visualStarts atomic.Int32
+	room.playVisualPCM = func(ctx context.Context, src io.Reader) error {
+		visualStarts.Add(1)
+		return v.playPCM(ctx, src)
+	}
 	// Honor production validation and use the test source without touching the LAN.
 	room.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
@@ -151,6 +170,19 @@ func TestRoomAudioLifecycleAndPriority(t *testing.T) {
 		t.Fatal(current.Body.String())
 	}
 	request("PUT", "", source, 409)
+	startConnections := connections.Load()
+	request("PATCH", "", `{"name":"live","volume":150}`, 200)
+	close(liveSample)
+	select {
+	case sample := <-played:
+		if sample != 150 || connections.Load() != startConnections || p.roomConfig().Volume != 150 ||
+			room.runtimeSnapshot().Name != "live" {
+			t.Fatalf("live update produced sample %d; connections %d", sample, connections.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no audio after live update")
+	}
+	request("PATCH", "", `{"name":"","volume":70}`, 200)
 	close(drop)
 	awaitPlayback()
 
@@ -192,15 +224,15 @@ func TestRoomAudioLifecycleAndPriority(t *testing.T) {
 	if config := reopened.roomConfig(); config.Source != fixtureAddress || config.Volume != 70 || config.enhancesVoice() {
 		t.Fatalf("config was not restored: %+v", config)
 	}
-	draft := strings.Replace(keepPassword, `"volume":70`, `"volume":35,"name":"temporary"`, 1)
+	draft := strings.Replace(keepPassword, `"volume":70`, `"volume":35,"name":"temporary","sound_lighting":true`, 1)
 	started := request("POST", "/start", `{"config":`+draft+`}`, 200)
 	if !strings.Contains(started.Body.String(), `"name":"temporary"`) {
 		t.Fatal("draft name not in playback status")
 	}
 	select {
 	case sample := <-played:
-		if sample != 35 {
-			t.Fatalf("draft volume produced sample %d", sample)
+		if sample != 35 || visualStarts.Load() != 1 {
+			t.Fatalf("draft volume produced sample %d; visual playback starts %d", sample, visualStarts.Load())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("draft did not start playback")
@@ -258,7 +290,7 @@ func TestRoomAutoGainLiftsQuietAudioAndLimitsPeaks(t *testing.T) {
 	var levels []int
 	wav := roomWAV{pcm: &pcm, rate: 24000, channels: 1}
 	enhancement := false
-	err := wav.stream(context.Background(), roomAudioConfig{Volume: 100, AutoGain: true, VoiceEnhancement: &enhancement}, frames, func(level int) {
+	err := wav.stream(context.Background(), roomAudioConfig{Volume: 100, AutoGain: true, VoiceEnhancement: &enhancement}, frames, nil, func(level int) {
 		levels = append(levels, level)
 	})
 	if err != io.EOF || len(levels) != frameCount+2 {
@@ -294,7 +326,7 @@ func TestRoomVoiceEnhancementSeparatesWeakSignalFromSustainedNoise(t *testing.T)
 		}
 		frames := make(chan roomFrame, quietFrames+voiceFrames)
 		wav := roomWAV{pcm: &pcm, rate: 24000, channels: 1}
-		if err := wav.stream(context.Background(), config, frames, func(int) {}); err != io.EOF {
+		if err := wav.stream(context.Background(), config, frames, nil, func(int) {}); err != io.EOF {
 			t.Fatal(err)
 		}
 		rms := func(f roomFrame) float64 {

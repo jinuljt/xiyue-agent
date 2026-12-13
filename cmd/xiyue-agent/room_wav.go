@@ -77,7 +77,7 @@ type roomFrame struct {
 	size int
 }
 
-func (wav roomWAV) stream(ctx context.Context, c roomAudioConfig, frames chan roomFrame, onAudio func(int)) error {
+func (wav roomWAV) stream(ctx context.Context, c roomAudioConfig, frames chan roomFrame, readVolume func() int, onAudio func(int)) error {
 	defer close(frames)
 	block := wav.channels * 2
 	input := make([]byte, ((wav.rate+49)/50)*block)
@@ -86,6 +86,9 @@ func (wav roomWAV) stream(ctx context.Context, c roomAudioConfig, frames chan ro
 	enhanceVoice := c.enhancesVoice()
 	autoGain := c.AutoGain || enhanceVoice
 	var noise roomNoiseReducer
+	if readVolume == nil {
+		readVolume = func() int { return c.Volume }
+	}
 	for ctx.Err() == nil {
 		expected := (wav.rate + remainder) / 50
 		remainder = (wav.rate + remainder) % 50
@@ -115,7 +118,8 @@ func (wav roomWAV) stream(ctx context.Context, c roomAudioConfig, frames chan ro
 			if enhanceVoice {
 				power, peak, signal = noise.reduce(frame.data[:frame.size])
 			}
-			volume := float64(c.Volume) / 100
+			percent := readVolume()
+			volume := float64(percent) / 100
 			if autoGain {
 				// Aim for -18 dBFS RMS, cap boost at +24 dB and ceiling at -6 dBFS.
 				// Near-silence relaxes gain instead of pulling the noise floor up.
@@ -129,12 +133,14 @@ func (wav roomWAV) stream(ctx context.Context, c roomAudioConfig, frames chan ro
 				}
 				gain += rate * (target - gain)
 				volume = min(gain*volume, 16384/float64(max(1, peak)))
+			} else if percent > 100 {
+				volume = min(volume, 32767/float64(max(1, peak)))
 			}
 			for i := range output {
 				sample := int16(binary.LittleEndian.Uint16(frame.data[i*2:]))
 				adjusted := int(float64(sample) * volume)
-				if !autoGain {
-					adjusted = int(sample) * c.Volume / 100
+				if !autoGain && percent <= 100 {
+					adjusted = int(sample) * percent / 100
 				}
 				binary.LittleEndian.PutUint16(frame.data[i*2:], uint16(int16(adjusted)))
 			}

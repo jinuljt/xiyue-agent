@@ -560,6 +560,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	room := newRoomAudio(ctx, speaker)
+	if oh2p && *outputDevice == "" && room.available() {
+		room.playVisualPCM = func(ctx context.Context, audio io.Reader) error {
+			return playALSA(ctx, "default", audio)
+		}
+	}
 	p.room, p.deviceModel, p.deviceFirmware = room, *deviceModel, *deviceFirmware
 	defer stop()
 	defer func() { _ = p.activity.flush() }()
